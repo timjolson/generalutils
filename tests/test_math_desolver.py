@@ -372,6 +372,19 @@ class _CallbackDESolverEnhanced(DESolver_Enhanced):
         self.callback_results.append((np.asarray(parameters), float(rv)))
 
 
+class _InterruptingDESolverEnhanced(DESolver_Enhanced):
+    def __init__(self, *args, **kwargs):
+        self.raise_on_callback = False
+        self.interrupt_after = None
+        self.callback_count = 0
+        super().__init__(*args, **kwargs)
+
+    def feval_callback(self, solver, parameters, rv, *args):
+        self.callback_count += 1
+        if self.raise_on_callback and self.interrupt_after is not None and self.callback_count >= self.interrupt_after:
+            raise KeyboardInterrupt("intentional interrupt for checkpoint test")
+
+
 def test_enhanced_workers_wait_and_report_threads():
     des = _CallbackDESolverEnhanced(
         _sleep_sphere,
@@ -395,6 +408,54 @@ def test_enhanced_workers_wait_and_report_threads():
         assert len(des._last_worker_results) > 0
     finally:
         des.close_workers()
+
+
+def test_enhanced_resume_with_different_workers_after_interrupt():
+    kwargs = dict(
+        bounds=[(-5, 5)] * 3,
+        seed=31,
+        popsize=5,
+        maxiter=8,
+        tol=0,
+        atol=0,
+    )
+
+    baseline = DESolver_Enhanced(_sleep_sphere, worker_mode='threads', worker_count=1, **kwargs)
+    interrupted = _InterruptingDESolverEnhanced(_sleep_sphere, worker_mode='threads', worker_count=4, **kwargs)
+    resumed = None
+    try:
+        # first generation complete in both paths
+        next(baseline)
+        next(interrupted)
+
+        # second generation interrupted after partial worker completion
+        interrupted.raise_on_callback = True
+        interrupted.interrupt_after = 2
+        interrupted.callback_count = 0
+        with pytest.raises(KeyboardInterrupt):
+            next(interrupted)
+
+        state = interrupted.state.copy()
+        assert state['deferred_state'] is not None
+        partial = np.asarray(state['deferred_state']['trial_energies'])
+        assert np.isfinite(partial).sum() >= 2
+
+        # resume with different worker mode/count
+        state['worker_mode'] = 'processes'
+        state['worker_count'] = 1
+        resumed = DESolver_Enhanced(_sleep_sphere, **json.loads(json.dumps(state)))
+
+        x_base, y_base = next(baseline)
+        x_res, y_res = next(resumed)
+        assert np.allclose(x_base, x_res)
+        assert np.isclose(y_base, y_res)
+        assert np.allclose(baseline.X, resumed.X)
+        assert np.allclose(baseline.Y, resumed.Y)
+    finally:
+        baseline.close_workers()
+        interrupted.close_workers()
+        if resumed is not None:
+            resumed.close_workers()
 
 
 def test_enhanced_workers_processes_state_roundtrip():

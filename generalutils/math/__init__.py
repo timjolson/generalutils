@@ -2,6 +2,7 @@ from scipy.optimize._differentialevolution import DifferentialEvolutionSolver
 from math import ceil
 import inspect
 import os
+from concurrent.futures import as_completed
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
 import numpy as np
 from tqdm import tqdm
@@ -340,6 +341,7 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
         self._workers_map_callable = None
         self._pending_futures = []
         self._last_worker_results = []
+        self._deferred_state = kwargs.pop('deferred_state', None)
 
         if worker_mode is not None and kwargs.get('workers', 1) != 1:
             raise ValueError("Provide either workers or worker_mode/worker_count, not both.")
@@ -398,6 +400,8 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
             self.dither = list(dither)
         if rng_state is not None:
             self._set_rng_state(rng_state)
+        if self._deferred_state is not None:
+            self._deferred_state = self._deserialize_deferred_state(self._deferred_state)
 
     def _configure_parallel_workers(self):
         mode = str(self.worker_mode).lower()
@@ -446,42 +450,180 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
     def gen_callback(self):
         return None
 
-    def _calculate_population_energies(self, population):
-        num_members = np.size(population, 0)
-        S = min(num_members, self.maxfun - self._nfev)
+    @staticmethod
+    def _serialize_deferred_state(state):
+        if state is None:
+            return None
+        return dict(
+            trial_pop=np.asarray(state['trial_pop']).tolist(),
+            feasible=np.asarray(state['feasible']).tolist(),
+            cv=np.asarray(state['cv']).tolist(),
+            trial_energies=np.asarray(state['trial_energies']).tolist(),
+        )
 
-        energies = np.full(num_members, np.inf)
+    @staticmethod
+    def _deserialize_deferred_state(state):
+        if state is None:
+            return None
+        return dict(
+            trial_pop=np.asarray(state['trial_pop']),
+            feasible=np.asarray(state['feasible'], dtype=bool),
+            cv=np.asarray(state['cv']),
+            trial_energies=np.asarray(state['trial_energies']),
+        )
+
+    def _evaluate_indices(self, population, indices, energies):
+        if len(indices) == 0:
+            return
+
+        if np.isfinite(self.maxfun):
+            budget = int(max(self.maxfun - self._nfev, 0))
+            if budget <= 0:
+                return
+            indices = indices[:budget]
+
         parameters_pop = self._scale_parameters(population)
 
+        if self.worker_mode is None:
+            for idx in indices:
+                rv = self.func(parameters_pop[idx])
+                energies[idx] = rv
+                self.feval_callback(self, parameters_pop[idx], rv, *self.args)
+                self._nfev += 1
+            return
+
+        pending = {}
+        processed = set()
         try:
-            calc_energies = list(self._mapwrapper(self.func, parameters_pop[0:S]))
-            calc_energies = np.squeeze(calc_energies)
-        except (TypeError, ValueError) as e:
-            raise RuntimeError(
-                "The map-like callable must be of the form f(func, iterable), "
-                "returning a sequence of numbers the same length as 'iterable'"
-            ) from e
+            for idx in indices:
+                fut = self._worker_executor.submit(self.func, parameters_pop[idx])
+                pending[fut] = idx
+            self._pending_futures = list(pending.keys())
 
-        if calc_energies.size != S:
-            if self.vectorized:
-                raise RuntimeError("The vectorized function must return an"
-                                   " array of shape (S,) when given an array"
-                                   " of shape (len(x), S)")
-            raise RuntimeError("func(x, *args) must return a scalar value")
-
-        energies[0:S] = calc_energies
-        for parameters, rv in zip(parameters_pop[0:S], calc_energies):
-            self.feval_callback(self, parameters, rv, *self.args)
-
-        if self.vectorized:
-            self._nfev += 1
-        else:
-            self._nfev += S
-
-        return energies
+            for fut in as_completed(pending):
+                idx = pending[fut]
+                rv = fut.result()
+                energies[idx] = rv
+                self.feval_callback(self, parameters_pop[idx], rv, *self.args)
+                self._nfev += 1
+                processed.add(fut)
+        except KeyboardInterrupt:
+            for fut, idx in pending.items():
+                if fut in processed:
+                    continue
+                if fut.done():
+                    rv = fut.result()
+                    energies[idx] = rv
+                    self.feval_callback(self, parameters_pop[idx], rv, *self.args)
+                    self._nfev += 1
+                    processed.add(fut)
+            for fut in pending:
+                if fut not in processed:
+                    fut.cancel()
+            self._pending_futures = [f for f in pending if not f.done()]
+            self._last_worker_results = [energies[pending[f]] for f in processed]
+            raise
+        finally:
+            if len(processed) == len(pending):
+                self._pending_futures = []
+                self._last_worker_results = [energies[pending[f]] for f in pending]
 
     def __next__(self):
-        x, nrg = DifferentialEvolutionSolver.__next__(self)
+        if np.any(np.isinf(self.population_energies)):
+            self.feasible, self.constraint_violation = (
+                self._calculate_population_feasibilities(self.population))
+
+            init_indices = np.where(self.feasible & np.isinf(self.population_energies))[0].tolist()
+            self._evaluate_indices(self.population, init_indices, self.population_energies)
+
+            if np.any(np.isinf(self.population_energies[self.feasible])):
+                raise KeyboardInterrupt
+
+            self._promote_lowest_energy()
+
+        if self.dither is not None:
+            self.scale = self.random_number_generator.uniform(self.dither[0], self.dither[1])
+
+        if self._updating == 'immediate':
+            for candidate in range(self.num_population_members):
+                if self._nfev > self.maxfun:
+                    raise StopIteration
+
+                trial = self._mutate(candidate)
+                self._ensure_constraint(trial)
+                parameters = self._scale_parameters(trial)
+
+                if self._wrapped_constraints:
+                    cv = self._constraint_violation_fn(parameters)
+                    feasible = False
+                    energy = np.inf
+                    if not np.sum(cv) > 0:
+                        feasible = True
+                        energy = self.func(parameters)
+                        self._nfev += 1
+                else:
+                    feasible = True
+                    cv = np.atleast_2d([0.])
+                    energy = self.func(parameters)
+                    self._nfev += 1
+
+                self.feval_callback(self, parameters, energy, *self.args)
+
+                if self._accept_trial(energy, feasible, cv,
+                                      self.population_energies[candidate],
+                                      self.feasible[candidate],
+                                      self.constraint_violation[candidate]):
+                    self.population[candidate] = trial
+                    self.population_energies[candidate] = np.squeeze(energy)
+                    self.feasible[candidate] = feasible
+                    self.constraint_violation[candidate] = cv
+
+                    if self._accept_trial(energy, feasible, cv,
+                                          self.population_energies[0],
+                                          self.feasible[0],
+                                          self.constraint_violation[0]):
+                        self._promote_lowest_energy()
+
+        elif self._updating == 'deferred':
+            if self._nfev >= self.maxfun:
+                raise StopIteration
+
+            if self._deferred_state is None:
+                trial_pop = self._mutate_many(np.arange(self.num_population_members))
+                self._ensure_constraint(trial_pop)
+                feasible, cv = self._calculate_population_feasibilities(trial_pop)
+                trial_energies = np.full(self.num_population_members, np.inf)
+                self._deferred_state = dict(
+                    trial_pop=trial_pop,
+                    feasible=feasible,
+                    cv=cv,
+                    trial_energies=trial_energies,
+                )
+
+            trial_pop = self._deferred_state['trial_pop']
+            feasible = self._deferred_state['feasible']
+            cv = self._deferred_state['cv']
+            trial_energies = self._deferred_state['trial_energies']
+
+            remaining = np.where(feasible & np.isinf(trial_energies))[0].tolist()
+            self._evaluate_indices(trial_pop, remaining, trial_energies)
+
+            if np.any(np.isinf(trial_energies[feasible])):
+                raise KeyboardInterrupt
+
+            loc = [self._accept_trial(*val) for val in
+                   zip(trial_energies, feasible, cv, self.population_energies,
+                       self.feasible, self.constraint_violation)]
+            loc = np.array(loc)
+            self.population = np.where(loc[:, np.newaxis], trial_pop, self.population)
+            self.population_energies = np.where(loc, trial_energies, self.population_energies)
+            self.feasible = np.where(loc, feasible, self.feasible)
+            self.constraint_violation = np.where(loc[:, np.newaxis], cv, self.constraint_violation)
+
+            self._promote_lowest_energy()
+            self._deferred_state = None
+
+        x, nrg = self.x, self.population_energies[0]
         self.gen_callback()
         return x, nrg
 
@@ -549,8 +691,6 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
 
     @property
     def state(self):
-        if self._pending_futures:
-            raise RuntimeError("Cannot save state while worker evaluations are still in progress.")
         state = dict(
             nfev=self._nfev,
             popsize=int(self.num_population_members / self.parameter_count),
@@ -569,6 +709,7 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
             workers=self.workers,
             worker_mode=self.worker_mode,
             worker_count=self.worker_count,
+            deferred_state=self._serialize_deferred_state(self._deferred_state),
             init=self.X.tolist(),
             nrg=self.population_energies.T.tolist(),
             constraints=list(self.constraints),
