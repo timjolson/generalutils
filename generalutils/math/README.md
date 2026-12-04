@@ -66,6 +66,14 @@ Additional state entries:
 
 - `rng_state`: serialized random generator state used by scipy differential evolution
 - `state_version`: integer marker for saved state format
+- `worker_mode`: `threads` or `processes` when built-in parallel workers are enabled
+- `worker_count`: number of thread/process workers used for evaluation mapping
+
+Optional built-in parallel workers:
+
+- `worker_mode='threads'` to use `concurrent.futures.ThreadPoolExecutor`
+- `worker_mode='processes'` to use `concurrent.futures.ProcessPoolExecutor`
+- `worker_count=<int>` to set worker count (defaults to CPU count when omitted)
 
 Example:
 
@@ -81,6 +89,15 @@ Example:
     # Restore and continue
     resumed = DESolver_Enhanced(func, **json.loads(saved))
     next(resumed)
+
+Thread workers example:
+
+    des = DESolver_Enhanced(
+        func,
+        bounds=[(-5, 5)] * 3,
+        worker_mode='threads',
+        worker_count=4,
+    )
 
     from differential_evolver import DESolver
     import json

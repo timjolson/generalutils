@@ -297,3 +297,62 @@ def test_enhanced_resume_continuity_across_sessions():
 def test_enhanced_inherits_scipy_base_directly():
     assert issubclass(DESolver_Enhanced, DifferentialEvolutionSolver)
     assert DESolver_Enhanced.__bases__[0] is DifferentialEvolutionSolver
+
+
+def test_enhanced_workers_threads_state_roundtrip():
+    des = DESolver_Enhanced(
+        _sphere,
+        bounds=[(-5, 5)] * 3,
+        seed=17,
+        popsize=5,
+        maxiter=8,
+        tol=0,
+        atol=0,
+        worker_mode='threads',
+        worker_count=2,
+    )
+    next(des)
+    state = json.loads(json.dumps(des.state))
+    restored = DESolver_Enhanced(_sphere, **state)
+    try:
+        assert state['worker_mode'] == 'threads'
+        assert state['worker_count'] == 2
+        x1, y1 = next(des)
+        x2, y2 = next(restored)
+        assert np.allclose(x1, x2)
+        assert np.isclose(y1, y2)
+    finally:
+        des.close_workers()
+        restored.close_workers()
+
+
+def test_enhanced_workers_processes_optional():
+    des = DESolver_Enhanced(
+        _sphere,
+        bounds=[(-5, 5)] * 3,
+        seed=19,
+        popsize=5,
+        maxiter=4,
+        tol=0,
+        atol=0,
+        worker_mode='processes',
+        worker_count=2,
+    )
+    try:
+        x, y = next(des)
+        assert x.shape == (3,)
+        assert np.isfinite(y)
+        assert des.state['worker_mode'] == 'processes'
+        assert des.state['worker_count'] == 2
+    finally:
+        des.close_workers()
+
+
+def test_enhanced_workers_mode_conflict():
+    with pytest.raises(ValueError):
+        DESolver_Enhanced(
+            _sphere,
+            bounds=[(-5, 5)] * 3,
+            workers=2,
+            worker_mode='threads',
+        )

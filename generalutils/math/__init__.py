@@ -1,6 +1,8 @@
 from scipy.optimize._differentialevolution import DifferentialEvolutionSolver
 from math import ceil
 import inspect
+import os
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
 import numpy as np
 from tqdm import tqdm
 
@@ -332,6 +334,14 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
               """
 
     def __init__(self, func, bounds, args=(), **kwargs):
+        worker_mode = kwargs.pop('worker_mode', None)
+        worker_count = kwargs.pop('worker_count', None)
+        self._worker_executor = None
+        self._workers_map_callable = None
+
+        if worker_mode is not None and kwargs.get('workers', 1) != 1:
+            raise ValueError("Provide either workers or worker_mode/worker_count, not both.")
+
         if _DE_USES_RNG_KWARG and 'seed' in kwargs and 'rng' not in kwargs:
             kwargs['rng'] = kwargs.pop('seed')
         elif not _DE_USES_RNG_KWARG and 'rng' in kwargs and 'seed' not in kwargs:
@@ -339,7 +349,8 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
 
         # store standard things
         self.seed = kwargs.get('seed', kwargs.get('rng', None))
-        self.workers = kwargs.get('workers', 1)
+        self.worker_mode = worker_mode
+        self.worker_count = worker_count
 
         # change `polish` default to False
         kwargs.setdefault('polish', False)
@@ -357,12 +368,15 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
         if dither is not None:
             kwargs['mutation'] = tuple(dither)
 
-        def _func(parameters, *args):
-            rv = func(parameters, *args)
-            self.feval_callback(self, parameters, rv, *args)
-            return rv
+        if self.worker_mode is not None:
+            kwargs['updating'] = 'deferred'
+            self._configure_parallel_workers()
+            kwargs['workers'] = self._workers_map_callable
+            self.workers = 1
+        else:
+            self.workers = kwargs.get('workers', 1)
 
-        super().__init__(_func, bounds, args, **kwargs)
+        super().__init__(func, bounds, args, **kwargs)
 
         if nrg is not None:
             self.population_energies[:] = nrg[:]
@@ -383,16 +397,87 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
         if rng_state is not None:
             self._set_rng_state(rng_state)
 
+    def _configure_parallel_workers(self):
+        mode = str(self.worker_mode).lower()
+        max_workers = self.worker_count or (os.cpu_count() or 1)
+        if max_workers < 1:
+            raise ValueError("worker_count must be >= 1")
+        self.worker_count = int(max_workers)
+
+        if mode in ('thread', 'threads'):
+            self.worker_mode = 'threads'
+            self._worker_executor = ThreadPoolExecutor(max_workers=self.worker_count)
+        elif mode in ('process', 'processes'):
+            self.worker_mode = 'processes'
+            self._worker_executor = ProcessPoolExecutor(max_workers=self.worker_count)
+        else:
+            raise ValueError("worker_mode must be one of: 'threads', 'processes'")
+
+        self._workers_map_callable = self._worker_map
+
+    def _worker_map(self, fn, iterable):
+        return list(self._worker_executor.map(fn, iterable))
+
+    def close_workers(self):
+        executor = getattr(self, '_worker_executor', None)
+        if executor is not None:
+            self._worker_executor.shutdown(wait=True, cancel_futures=False)
+            self._worker_executor = None
+            self._workers_map_callable = None
+
     def feval_callback(self, parameters, rv, *args):
         return None
 
     def gen_callback(self):
         return None
 
+    def _calculate_population_energies(self, population):
+        num_members = np.size(population, 0)
+        S = min(num_members, self.maxfun - self._nfev)
+
+        energies = np.full(num_members, np.inf)
+        parameters_pop = self._scale_parameters(population)
+
+        try:
+            calc_energies = list(self._mapwrapper(self.func, parameters_pop[0:S]))
+            calc_energies = np.squeeze(calc_energies)
+        except (TypeError, ValueError) as e:
+            raise RuntimeError(
+                "The map-like callable must be of the form f(func, iterable), "
+                "returning a sequence of numbers the same length as 'iterable'"
+            ) from e
+
+        if calc_energies.size != S:
+            if self.vectorized:
+                raise RuntimeError("The vectorized function must return an"
+                                   " array of shape (S,) when given an array"
+                                   " of shape (len(x), S)")
+            raise RuntimeError("func(x, *args) must return a scalar value")
+
+        energies[0:S] = calc_energies
+        for parameters, rv in zip(parameters_pop[0:S], calc_energies):
+            self.feval_callback(self, parameters, rv, *self.args)
+
+        if self.vectorized:
+            self._nfev += 1
+        else:
+            self._nfev += S
+
+        return energies
+
     def __next__(self):
         x, nrg = DifferentialEvolutionSolver.__next__(self)
         self.gen_callback()
         return x, nrg
+
+    def solve(self):
+        try:
+            return super().solve()
+        finally:
+            self.close_workers()
+
+    def __del__(self):
+        self.close_workers()
 
     @staticmethod
     def _jsonify_value(val):
@@ -465,6 +550,8 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
             disp=bool(self.disp),
             updating=self._updating,
             workers=self.workers,
+            worker_mode=self.worker_mode,
+            worker_count=self.worker_count,
             init=self.X.tolist(),
             nrg=self.population_energies.T.tolist(),
             constraints=list(self.constraints),
