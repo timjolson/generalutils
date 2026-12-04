@@ -308,6 +308,82 @@ class DESolver(DifferentialEvolutionSolver):
         return self.population_energies[0]
 
 
+class DESolver_Enhanced(DESolver):
+    __doc__ = str(DESolver.__doc__) + \
+              """
+              Enhanced:
+              state['rng_state'] - RNG state for deterministic save/resume continuity
+              state['state_version'] - version marker for saved state format
+              """
+
+    def __init__(self, func, bounds, args=(), **kwargs):
+        rng_state = kwargs.pop('rng_state', None)
+        kwargs.pop('state_version', None)
+        super().__init__(func, bounds, args=args, **kwargs)
+        if rng_state is not None:
+            self._set_rng_state(rng_state)
+
+    @staticmethod
+    def _jsonify_value(val):
+        if isinstance(val, np.ndarray):
+            return dict(__type__='ndarray', value=val.tolist())
+        if isinstance(val, tuple):
+            return dict(__type__='tuple', value=[DESolver_Enhanced._jsonify_value(v) for v in val])
+        if isinstance(val, list):
+            return [DESolver_Enhanced._jsonify_value(v) for v in val]
+        if isinstance(val, dict):
+            return {k: DESolver_Enhanced._jsonify_value(v) for k, v in val.items()}
+        return val
+
+    @staticmethod
+    def _dejsonify_value(val):
+        if isinstance(val, dict):
+            if val.get('__type__') == 'ndarray':
+                return np.asarray(val['value'])
+            if val.get('__type__') == 'tuple':
+                return tuple(DESolver_Enhanced._dejsonify_value(v) for v in val['value'])
+            return {k: DESolver_Enhanced._dejsonify_value(v) for k, v in val.items()}
+        if isinstance(val, list):
+            return [DESolver_Enhanced._dejsonify_value(v) for v in val]
+        return val
+
+    def _get_rng(self):
+        for attr in ('random_number_generator', 'rng', '_random_number_generator'):
+            if hasattr(self, attr):
+                return getattr(self, attr)
+        return None
+
+    def _get_rng_state(self):
+        rng = self._get_rng()
+        if rng is None:
+            return None
+        if hasattr(rng, 'bit_generator') and hasattr(rng.bit_generator, 'state'):
+            return dict(kind='bit_generator', value=self._jsonify_value(rng.bit_generator.state))
+        if hasattr(rng, 'get_state'):
+            return dict(kind='random_state', value=self._jsonify_value(rng.get_state()))
+        return None
+
+    def _set_rng_state(self, rng_state):
+        if rng_state is None:
+            return
+        rng = self._get_rng()
+        if rng is None:
+            return
+        kind = rng_state.get('kind')
+        value = self._dejsonify_value(rng_state.get('value'))
+        if kind == 'bit_generator' and hasattr(rng, 'bit_generator'):
+            rng.bit_generator.state = value
+        elif kind == 'random_state' and hasattr(rng, 'set_state'):
+            rng.set_state(value)
+
+    @property
+    def state(self):
+        state = super().state.copy()
+        state['rng_state'] = self._get_rng_state()
+        state['state_version'] = 1
+        return state
+
+
 class DESolver_Pbar(DESolver):
     def __init__(self, func, bounds, args=(), **kwargs):
         # wrap func with pbar updates

@@ -4,7 +4,7 @@ from scipy.optimize import rosen
 import numpy as np
 import time
 
-from generalutils.math import DESolver, DESolver_Pbar
+from generalutils.math import DESolver, DESolver_Pbar, DESolver_Enhanced
 
 logging.basicConfig(filename='logs/test_math_desolver.log', filemode='w', level=logging.DEBUG)
 
@@ -233,3 +233,61 @@ def test_tqdm_resume_interrupted():
     assert des.pbar_gen_mutations.n == 7
     assert np.isclose(des.pbar_gens.n, 4.1)
 
+
+def _sphere(x):
+    return np.sum(np.square(x))
+
+
+def test_enhanced_state_json_roundtrip():
+    des = DESolver_Enhanced(
+        _sphere,
+        bounds=[(-5, 5)] * 3,
+        seed=3,
+        popsize=5,
+        maxiter=8,
+        tol=0,
+        atol=0,
+    )
+    next(des)
+    next(des)
+
+    state_text = json.dumps(des.state)
+    restored_state = json.loads(state_text)
+    restored = DESolver_Enhanced(_sphere, **restored_state)
+
+    x1, y1 = next(des)
+    x2, y2 = next(restored)
+    assert np.allclose(x1, x2)
+    assert np.isclose(y1, y2)
+    assert np.allclose(des.X, restored.X)
+    assert np.allclose(des.Y, restored.Y)
+    assert des._nfev == restored._nfev
+
+
+def test_enhanced_resume_continuity_across_sessions():
+    kwargs = dict(
+        bounds=[(-5, 5)] * 3,
+        seed=7,
+        popsize=6,
+        maxiter=12,
+        tol=0,
+        atol=0,
+    )
+
+    continuous = DESolver_Enhanced(_sphere, **kwargs)
+    for _ in range(6):
+        x_cont, y_cont = next(continuous)
+
+    resumed = DESolver_Enhanced(_sphere, **kwargs)
+    for _ in range(3):
+        next(resumed)
+
+    resumed = DESolver_Enhanced(_sphere, **json.loads(json.dumps(resumed.state)))
+    for _ in range(3):
+        x_res, y_res = next(resumed)
+
+    assert np.allclose(x_cont, x_res)
+    assert np.isclose(y_cont, y_res)
+    assert np.allclose(continuous.X, resumed.X)
+    assert np.allclose(continuous.Y, resumed.Y)
+    assert continuous._nfev == resumed._nfev
