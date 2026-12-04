@@ -1,10 +1,11 @@
 import pytest
 import os, sys, logging, json
 from scipy.optimize import rosen
+from scipy.optimize._differentialevolution import DifferentialEvolutionSolver
 import numpy as np
 import time
 
-from generalutils.math import DESolver, DESolver_Pbar
+from generalutils.math import DESolver, DESolver_Pbar, DESolver_Enhanced
 
 logging.basicConfig(filename='logs/test_math_desolver.log', filemode='w', level=logging.DEBUG)
 
@@ -233,3 +234,315 @@ def test_tqdm_resume_interrupted():
     assert des.pbar_gen_mutations.n == 7
     assert np.isclose(des.pbar_gens.n, 4.1)
 
+
+def _sphere(x):
+    return np.sum(np.square(x))
+
+
+def test_enhanced_state_json_roundtrip():
+    des = DESolver_Enhanced(
+        _sphere,
+        bounds=[(-5, 5)] * 3,
+        seed=3,
+        popsize=5,
+        maxiter=8,
+        tol=0,
+        atol=0,
+    )
+    next(des)
+    next(des)
+
+    state_text = json.dumps(des.state)
+    restored_state = json.loads(state_text)
+    restored = DESolver_Enhanced(_sphere, **restored_state)
+
+    x1, y1 = next(des)
+    x2, y2 = next(restored)
+    assert np.allclose(x1, x2)
+    assert np.isclose(y1, y2)
+    assert np.allclose(des.X, restored.X)
+    assert np.allclose(des.Y, restored.Y)
+    assert des._nfev == restored._nfev
+
+
+def test_enhanced_resume_continuity_across_sessions():
+    kwargs = dict(
+        bounds=[(-5, 5)] * 3,
+        seed=7,
+        popsize=6,
+        maxiter=12,
+        tol=0,
+        atol=0,
+    )
+
+    continuous = DESolver_Enhanced(_sphere, **kwargs)
+    for _ in range(6):
+        x_cont, y_cont = next(continuous)
+
+    resumed = DESolver_Enhanced(_sphere, **kwargs)
+    for _ in range(3):
+        next(resumed)
+
+    resumed = DESolver_Enhanced(_sphere, **json.loads(json.dumps(resumed.state)))
+    for _ in range(3):
+        x_res, y_res = next(resumed)
+
+    assert np.allclose(x_cont, x_res)
+    assert np.isclose(y_cont, y_res)
+    assert np.allclose(continuous.X, resumed.X)
+    assert np.allclose(continuous.Y, resumed.Y)
+    assert continuous._nfev == resumed._nfev
+
+
+def test_enhanced_inherits_scipy_base_directly():
+    assert issubclass(DESolver_Enhanced, DifferentialEvolutionSolver)
+    assert DESolver_Enhanced.__bases__[0] is DifferentialEvolutionSolver
+
+
+def test_enhanced_best_energy_trends():
+    des = DESolver_Enhanced(
+        _sphere,
+        bounds=[(-5, 5)] * 3,
+        seed=11,
+        popsize=5,
+        maxiter=5,
+        tol=0,
+        atol=0,
+    )
+    next(des)
+    next(des)
+    next(des)
+
+    by_feval = des.best_by_feval
+    by_gen = des.best_by_generation
+
+    assert len(by_feval) == des._nfev
+    assert len(by_gen) == 3
+    assert by_gen[-1]['nfev'] == des._nfev
+    assert np.isclose(by_gen[-1]['best'], des.y)
+    assert all(by_feval[i]['best'] <= by_feval[i - 1]['best'] for i in range(1, len(by_feval)))
+    assert all(by_gen[i]['best'] <= by_gen[i - 1]['best'] for i in range(1, len(by_gen)))
+    des.close_workers()
+
+
+def test_enhanced_best_energy_trends_resume_continuity():
+    kwargs = dict(
+        bounds=[(-5, 5)] * 3,
+        seed=13,
+        popsize=5,
+        maxiter=8,
+        tol=0,
+        atol=0,
+    )
+
+    continuous = DESolver_Enhanced(_sphere, **kwargs)
+    resumed = DESolver_Enhanced(_sphere, **kwargs)
+    for _ in range(2):
+        next(continuous)
+        next(resumed)
+
+    resumed = DESolver_Enhanced(_sphere, **json.loads(json.dumps(resumed.state)))
+    next(continuous)
+    next(resumed)
+
+    _assert_best_history_equalish(continuous.best_by_feval, resumed.best_by_feval)
+    _assert_best_history_equalish(continuous.best_by_generation, resumed.best_by_generation)
+    continuous.close_workers()
+    resumed.close_workers()
+
+
+def test_enhanced_workers_threads_state_roundtrip():
+    des = DESolver_Enhanced(
+        _sphere,
+        bounds=[(-5, 5)] * 3,
+        seed=17,
+        popsize=5,
+        maxiter=8,
+        tol=0,
+        atol=0,
+        worker_mode='threads',
+        worker_count=2,
+    )
+    next(des)
+    state = json.loads(json.dumps(des.state))
+    restored = DESolver_Enhanced(_sphere, **state)
+    try:
+        assert state['worker_mode'] == 'threads'
+        assert state['worker_count'] == 2
+        x1, y1 = next(des)
+        x2, y2 = next(restored)
+        assert np.allclose(x1, x2)
+        assert np.isclose(y1, y2)
+    finally:
+        des.close_workers()
+        restored.close_workers()
+
+
+def test_enhanced_workers_processes_optional():
+    des = DESolver_Enhanced(
+        _sphere,
+        bounds=[(-5, 5)] * 3,
+        seed=19,
+        popsize=5,
+        maxiter=4,
+        tol=0,
+        atol=0,
+        worker_mode='processes',
+        worker_count=2,
+    )
+    try:
+        x, y = next(des)
+        assert x.shape == (3,)
+        assert np.isfinite(y)
+        assert des.state['worker_mode'] == 'processes'
+        assert des.state['worker_count'] == 2
+    finally:
+        des.close_workers()
+
+
+def test_enhanced_workers_mode_conflict():
+    with pytest.raises(ValueError):
+        DESolver_Enhanced(
+            _sphere,
+            bounds=[(-5, 5)] * 3,
+            workers=2,
+            worker_mode='threads',
+        )
+
+
+def _sleep_sphere(x):
+    time.sleep(0.01)
+    return np.sum(np.square(x))
+
+
+class _CallbackDESolverEnhanced(DESolver_Enhanced):
+    def __init__(self, *args, **kwargs):
+        self.callback_results = []
+        super().__init__(*args, **kwargs)
+
+    def feval_callback(self, solver, parameters, rv, *args):
+        self.callback_results.append((np.asarray(parameters), float(rv)))
+
+
+def _assert_best_history_equalish(left, right):
+    assert len(left) == len(right)
+    for l, r in zip(left, right):
+        assert l['nfev'] == r['nfev']
+        if 'generation' in l or 'generation' in r:
+            assert l['generation'] == r['generation']
+        assert np.isclose(l['best'], r['best'])
+
+
+class _InterruptingDESolverEnhanced(DESolver_Enhanced):
+    def __init__(self, *args, **kwargs):
+        self.raise_on_callback = False
+        self.interrupt_after = None
+        self.callback_count = 0
+        super().__init__(*args, **kwargs)
+
+    def feval_callback(self, solver, parameters, rv, *args):
+        self.callback_count += 1
+        if self.raise_on_callback and self.interrupt_after is not None and self.callback_count >= self.interrupt_after:
+            raise KeyboardInterrupt("intentional interrupt for checkpoint test")
+
+
+def test_enhanced_workers_wait_and_report_threads():
+    des = _CallbackDESolverEnhanced(
+        _sleep_sphere,
+        bounds=[(-5, 5)] * 3,
+        seed=23,
+        popsize=4,
+        maxiter=1,
+        tol=0,
+        atol=0,
+        worker_mode='threads',
+        worker_count=2,
+    )
+    try:
+        start = time.perf_counter()
+        next(des)
+        elapsed = time.perf_counter() - start
+
+        assert elapsed >= 0.02
+        assert len(des.callback_results) == des._nfev
+        assert des._pending_futures == []
+        assert len(des._last_worker_results) > 0
+    finally:
+        des.close_workers()
+
+
+def test_enhanced_resume_with_different_workers_after_interrupt():
+    kwargs = dict(
+        bounds=[(-5, 5)] * 3,
+        seed=31,
+        popsize=5,
+        maxiter=8,
+        tol=0,
+        atol=0,
+    )
+
+    baseline = DESolver_Enhanced(_sleep_sphere, worker_mode='threads', worker_count=1, **kwargs)
+    interrupted = _InterruptingDESolverEnhanced(_sleep_sphere, worker_mode='threads', worker_count=4, **kwargs)
+    resumed = None
+    try:
+        # first generation complete in both paths
+        next(baseline)
+        next(interrupted)
+
+        # second generation interrupted after partial worker completion
+        interrupted.raise_on_callback = True
+        interrupted.interrupt_after = 2
+        interrupted.callback_count = 0
+        with pytest.raises(KeyboardInterrupt):
+            next(interrupted)
+
+        state = interrupted.state.copy()
+        assert state['deferred_state'] is not None
+        partial = np.asarray(state['deferred_state']['trial_energies'])
+        assert np.isfinite(partial).sum() >= 2
+
+        # resume with different worker mode/count
+        state['worker_mode'] = 'processes'
+        state['worker_count'] = 1
+        resumed = DESolver_Enhanced(_sleep_sphere, **json.loads(json.dumps(state)))
+
+        x_base, y_base = next(baseline)
+        x_res, y_res = next(resumed)
+        assert np.allclose(x_base, x_res)
+        assert np.isclose(y_base, y_res)
+        assert np.allclose(baseline.X, resumed.X)
+        assert np.allclose(baseline.Y, resumed.Y)
+        assert len(resumed.best_by_feval) > 0
+        assert len(resumed.best_by_generation) > 0
+    finally:
+        baseline.close_workers()
+        interrupted.close_workers()
+        if resumed is not None:
+            resumed.close_workers()
+
+
+def test_enhanced_workers_processes_state_roundtrip():
+    des = DESolver_Enhanced(
+        _sphere,
+        bounds=[(-5, 5)] * 3,
+        seed=29,
+        popsize=5,
+        maxiter=8,
+        tol=0,
+        atol=0,
+        worker_mode='processes',
+        worker_count=2,
+    )
+    next(des)
+    state = json.loads(json.dumps(des.state))
+    restored = DESolver_Enhanced(_sphere, **state)
+    try:
+        assert state['worker_mode'] == 'processes'
+        assert state['worker_count'] == 2
+        x1, y1 = next(des)
+        x2, y2 = next(restored)
+        assert np.allclose(x1, x2)
+        assert np.isclose(y1, y2)
+    finally:
+        des.close_workers()
+        restored.close_workers()
