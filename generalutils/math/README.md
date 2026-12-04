@@ -56,8 +56,8 @@ Also see: scipy.optimize._differentialevolution.DifferentialEvolutionSolver
 DESolver_Pbar is the same class with progress bars.
 
 ### generalutils.math.DESolver_Enhanced
-Extension of `DESolver` that adds deterministic session continuity by storing and restoring
-the solver RNG state in `state`.
+Extension of scipy's `DifferentialEvolutionSolver` that adds deterministic session continuity
+by storing and restoring solver state, including RNG state, in `state`.
 
 Use this class when you need stop/save/resume behavior that continues the same optimization
 path after restoring from serialized state.

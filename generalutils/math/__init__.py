@@ -316,15 +316,39 @@ class DESolver(DifferentialEvolutionSolver):
         return self.population_energies[0]
 
 
-class DESolver_Enhanced(DESolver):
-    __doc__ = str(DESolver.__doc__) + \
+class DESolver_Enhanced(DifferentialEvolutionSolver):
+    __doc__ = str(DifferentialEvolutionSolver.__doc__) + \
               """
               Enhanced:
+              state - kwargs dict to resume with DESolver_Enhanced(func, **state)
+              X - copy of population
+              Y - copy of function results (ordered same as population)
+              y - best result (lowest energy)
               state['rng_state'] - RNG state for deterministic save/resume continuity
               state['state_version'] - version marker for saved state format
+              
+              gen_callback(DESolver_Enhanced)
+              feval_callback(DESolver_Enhanced, x, y, *args)
               """
 
     def __init__(self, func, bounds, args=(), **kwargs):
+        if _DE_USES_RNG_KWARG and 'seed' in kwargs and 'rng' not in kwargs:
+            kwargs['rng'] = kwargs.pop('seed')
+        elif not _DE_USES_RNG_KWARG and 'rng' in kwargs and 'seed' not in kwargs:
+            kwargs['seed'] = kwargs.pop('rng')
+
+        # store standard things
+        self.seed = kwargs.get('seed', kwargs.get('rng', None))
+        self.workers = kwargs.get('workers', 1)
+
+        # change `polish` default to False
+        kwargs.setdefault('polish', False)
+
+        # state values used for restoring from a saved state
+        nrg = kwargs.pop('nrg', None)
+        nfev = kwargs.pop('nfev', None)
+        constraint_violation = kwargs.pop('constraint_violation', None)
+        feasible = kwargs.pop('feasible', None)
         rng_state = kwargs.pop('rng_state', None)
         kwargs.pop('state_version', None)
         random_population_index = kwargs.pop('random_population_index', None)
@@ -332,15 +356,43 @@ class DESolver_Enhanced(DESolver):
         dither = kwargs.pop('dither', None)
         if dither is not None:
             kwargs['mutation'] = tuple(dither)
-        super().__init__(func, bounds, args=args, **kwargs)
-        if rng_state is not None:
-            self._set_rng_state(rng_state)
+
+        def _func(parameters, *args):
+            rv = func(parameters, *args)
+            self.feval_callback(self, parameters, rv, *args)
+            return rv
+
+        super().__init__(_func, bounds, args, **kwargs)
+
+        if nrg is not None:
+            self.population_energies[:] = nrg[:]
+        if nfev is not None:
+            self._nfev = nfev
+        if constraint_violation is not None:
+            self.constraint_violation = np.asarray(constraint_violation)
+        if feasible is not None:
+            self.feasible = np.asarray(feasible)
         if random_population_index is not None:
             self._random_population_index = np.asarray(random_population_index, dtype=int)
         if inited is not None:
             self._inited = bool(inited)
+        elif not hasattr(self, '_inited'):
+            self._inited = True
         if dither is not None:
             self.dither = list(dither)
+        if rng_state is not None:
+            self._set_rng_state(rng_state)
+
+    def feval_callback(self, parameters, rv, *args):
+        return None
+
+    def gen_callback(self):
+        return None
+
+    def __next__(self):
+        x, nrg = DifferentialEvolutionSolver.__next__(self)
+        self.gen_callback()
+        return x, nrg
 
     @staticmethod
     def _jsonify_value(val):
@@ -397,7 +449,29 @@ class DESolver_Enhanced(DESolver):
 
     @property
     def state(self):
-        state = super().state.copy()
+        state = dict(
+            nfev=self._nfev,
+            popsize=int(self.num_population_members / self.parameter_count),
+            bounds=self.limits.T.tolist(),
+            maxiter=self.maxiter,
+            maxfun=self.maxfun,
+            mutation=list(self.scale) if hasattr(self.scale, '__iter__') else self.scale,
+            recombination=self.cross_over_probability,
+            tol=self.tol,
+            atol=self.atol,
+            strategy=self.strategy,
+            seed=self.seed,
+            polish=bool(self.polish),
+            disp=bool(self.disp),
+            updating=self._updating,
+            workers=self.workers,
+            init=self.X.tolist(),
+            nrg=self.population_energies.T.tolist(),
+            constraints=list(self.constraints),
+            constraint_violation=self.constraint_violation.tolist() if isinstance(self.constraint_violation, np.ndarray)
+            else self.constraint_violation,
+            feasible=list(map(bool, self.feasible)),
+        )
         if getattr(self, 'dither', None) is not None:
             state['mutation'] = list(self.dither)
             state['dither'] = list(self.dither)
@@ -405,10 +479,25 @@ class DESolver_Enhanced(DESolver):
             state['mutation'] = list(self.scale) if hasattr(self.scale, '__iter__') else self.scale
             state['dither'] = None
         state['random_population_index'] = self._random_population_index.tolist()
-        state['inited'] = bool(self._inited)
+        state['inited'] = bool(getattr(self, '_inited', True))
         state['rng_state'] = self._get_rng_state()
         state['state_version'] = 1
-        return state
+        return state.copy()
+
+    @property
+    def X(self):
+        """The current population without internal scaling"""
+        return self._scale_parameters(self.population)
+
+    @property
+    def Y(self):
+        """The current population energies"""
+        return self.population_energies.copy()
+
+    @property
+    def y(self):
+        """The current best energy"""
+        return self.population_energies[0]
 
 
 class DESolver_Pbar(DESolver):

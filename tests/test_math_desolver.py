@@ -1,6 +1,7 @@
 import pytest
 import os, sys, logging, json
 from scipy.optimize import rosen
+from scipy.optimize._differentialevolution import DifferentialEvolutionSolver
 import numpy as np
 import time
 
@@ -291,3 +292,8 @@ def test_enhanced_resume_continuity_across_sessions():
     assert np.allclose(continuous.X, resumed.X)
     assert np.allclose(continuous.Y, resumed.Y)
     assert continuous._nfev == resumed._nfev
+
+
+def test_enhanced_inherits_scipy_base_directly():
+    assert issubclass(DESolver_Enhanced, DifferentialEvolutionSolver)
+    assert DESolver_Enhanced.__bases__[0] is DifferentialEvolutionSolver
