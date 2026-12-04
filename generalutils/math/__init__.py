@@ -1,7 +1,10 @@
 from scipy.optimize._differentialevolution import DifferentialEvolutionSolver
 from math import ceil
+import inspect
 import numpy as np
 from tqdm import tqdm
+
+_DE_USES_RNG_KWARG = 'rng' in inspect.signature(DifferentialEvolutionSolver.__init__).parameters
 
 
 def constrain(val, less_lim, more_lim):
@@ -213,8 +216,13 @@ class DESolver(DifferentialEvolutionSolver):
               """
 
     def __init__(self, func, bounds, args=(), **kwargs):
+        if _DE_USES_RNG_KWARG and 'seed' in kwargs and 'rng' not in kwargs:
+            kwargs['rng'] = kwargs.pop('seed')
+        elif not _DE_USES_RNG_KWARG and 'rng' in kwargs and 'seed' not in kwargs:
+            kwargs['seed'] = kwargs.pop('rng')
+
         # store standard things
-        self.seed = kwargs.get('seed', None)
+        self.seed = kwargs.get('seed', kwargs.get('rng', None))
         self.workers = kwargs.get('workers', 1)
 
         # change `polish` default to False
@@ -319,9 +327,20 @@ class DESolver_Enhanced(DESolver):
     def __init__(self, func, bounds, args=(), **kwargs):
         rng_state = kwargs.pop('rng_state', None)
         kwargs.pop('state_version', None)
+        random_population_index = kwargs.pop('random_population_index', None)
+        inited = kwargs.pop('inited', None)
+        dither = kwargs.pop('dither', None)
+        if dither is not None:
+            kwargs['mutation'] = tuple(dither)
         super().__init__(func, bounds, args=args, **kwargs)
         if rng_state is not None:
             self._set_rng_state(rng_state)
+        if random_population_index is not None:
+            self._random_population_index = np.asarray(random_population_index, dtype=int)
+        if inited is not None:
+            self._inited = bool(inited)
+        if dither is not None:
+            self.dither = list(dither)
 
     @staticmethod
     def _jsonify_value(val):
@@ -379,6 +398,14 @@ class DESolver_Enhanced(DESolver):
     @property
     def state(self):
         state = super().state.copy()
+        if getattr(self, 'dither', None) is not None:
+            state['mutation'] = list(self.dither)
+            state['dither'] = list(self.dither)
+        else:
+            state['mutation'] = list(self.scale) if hasattr(self.scale, '__iter__') else self.scale
+            state['dither'] = None
+        state['random_population_index'] = self._random_population_index.tolist()
+        state['inited'] = bool(self._inited)
         state['rng_state'] = self._get_rng_state()
         state['state_version'] = 1
         return state
