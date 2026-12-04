@@ -74,6 +74,7 @@ Optional built-in parallel workers:
 - `worker_mode='threads'` to use `concurrent.futures.ThreadPoolExecutor`
 - `worker_mode='processes'` to use `concurrent.futures.ProcessPoolExecutor`
 - `worker_count=<int>` to set worker count (defaults to CPU count when omitted)
+- Worker evaluations are synchronized per iteration; `next()` waits for workers to finish and collect results.
 
 Example:
 

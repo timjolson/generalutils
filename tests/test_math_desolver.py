@@ -356,3 +356,69 @@ def test_enhanced_workers_mode_conflict():
             workers=2,
             worker_mode='threads',
         )
+
+
+def _sleep_sphere(x):
+    time.sleep(0.01)
+    return np.sum(np.square(x))
+
+
+class _CallbackDESolverEnhanced(DESolver_Enhanced):
+    def __init__(self, *args, **kwargs):
+        self.callback_results = []
+        super().__init__(*args, **kwargs)
+
+    def feval_callback(self, solver, parameters, rv, *args):
+        self.callback_results.append((np.asarray(parameters), float(rv)))
+
+
+def test_enhanced_workers_wait_and_report_threads():
+    des = _CallbackDESolverEnhanced(
+        _sleep_sphere,
+        bounds=[(-5, 5)] * 3,
+        seed=23,
+        popsize=4,
+        maxiter=1,
+        tol=0,
+        atol=0,
+        worker_mode='threads',
+        worker_count=2,
+    )
+    try:
+        start = time.perf_counter()
+        next(des)
+        elapsed = time.perf_counter() - start
+
+        assert elapsed >= 0.02
+        assert len(des.callback_results) == des._nfev
+        assert des._pending_futures == []
+        assert len(des._last_worker_results) > 0
+    finally:
+        des.close_workers()
+
+
+def test_enhanced_workers_processes_state_roundtrip():
+    des = DESolver_Enhanced(
+        _sphere,
+        bounds=[(-5, 5)] * 3,
+        seed=29,
+        popsize=5,
+        maxiter=8,
+        tol=0,
+        atol=0,
+        worker_mode='processes',
+        worker_count=2,
+    )
+    next(des)
+    state = json.loads(json.dumps(des.state))
+    restored = DESolver_Enhanced(_sphere, **state)
+    try:
+        assert state['worker_mode'] == 'processes'
+        assert state['worker_count'] == 2
+        x1, y1 = next(des)
+        x2, y2 = next(restored)
+        assert np.allclose(x1, x2)
+        assert np.isclose(y1, y2)
+    finally:
+        des.close_workers()
+        restored.close_workers()

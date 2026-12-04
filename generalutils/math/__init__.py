@@ -338,6 +338,8 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
         worker_count = kwargs.pop('worker_count', None)
         self._worker_executor = None
         self._workers_map_callable = None
+        self._pending_futures = []
+        self._last_worker_results = []
 
         if worker_mode is not None and kwargs.get('workers', 1) != 1:
             raise ValueError("Provide either workers or worker_mode/worker_count, not both.")
@@ -416,9 +418,22 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
         self._workers_map_callable = self._worker_map
 
     def _worker_map(self, fn, iterable):
-        return list(self._worker_executor.map(fn, iterable))
+        futures = [self._worker_executor.submit(fn, item) for item in iterable]
+        self._pending_futures = futures
+        try:
+            results = [future.result() for future in futures]
+        finally:
+            self._pending_futures = []
+        self._last_worker_results = list(results)
+        return results
 
     def close_workers(self):
+        for future in list(getattr(self, '_pending_futures', [])):
+            try:
+                future.cancel()
+            except Exception:
+                pass
+        self._pending_futures = []
         executor = getattr(self, '_worker_executor', None)
         if executor is not None:
             self._worker_executor.shutdown(wait=True, cancel_futures=False)
@@ -534,6 +549,8 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
 
     @property
     def state(self):
+        if self._pending_futures:
+            raise RuntimeError("Cannot save state while worker evaluations are still in progress.")
         state = dict(
             nfev=self._nfev,
             popsize=int(self.num_population_members / self.parameter_count),
