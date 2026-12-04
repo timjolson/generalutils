@@ -62,12 +62,19 @@ by storing and restoring solver state, including RNG state, in `state`.
 Use this class when you need stop/save/resume behavior that continues the same optimization
 path after restoring from serialized state.
 
+Trend helpers:
+
+- `best_by_feval`: copy of best-energy trend over function evaluations
+- `best_by_generation`: copy of best-energy trend over generations
+
 Additional state entries:
 
 - `rng_state`: serialized random generator state used by scipy differential evolution
 - `state_version`: integer marker for saved state format
 - `worker_mode`: `threads` or `processes` when built-in parallel workers are enabled
 - `worker_count`: number of thread/process workers used for evaluation mapping
+- `best_energy_by_feval`: best-energy trend sampled at each completed function evaluation
+- `best_energy_by_generation`: best-energy trend sampled at each completed generation
 
 Optional built-in parallel workers:
 

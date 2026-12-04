@@ -299,6 +299,58 @@ def test_enhanced_inherits_scipy_base_directly():
     assert DESolver_Enhanced.__bases__[0] is DifferentialEvolutionSolver
 
 
+def test_enhanced_best_energy_trends():
+    des = DESolver_Enhanced(
+        _sphere,
+        bounds=[(-5, 5)] * 3,
+        seed=11,
+        popsize=5,
+        maxiter=5,
+        tol=0,
+        atol=0,
+    )
+    next(des)
+    next(des)
+    next(des)
+
+    by_feval = des.best_by_feval
+    by_gen = des.best_by_generation
+
+    assert len(by_feval) == des._nfev
+    assert len(by_gen) == 3
+    assert by_gen[-1]['nfev'] == des._nfev
+    assert np.isclose(by_gen[-1]['best'], des.y)
+    assert all(by_feval[i]['best'] <= by_feval[i - 1]['best'] for i in range(1, len(by_feval)))
+    assert all(by_gen[i]['best'] <= by_gen[i - 1]['best'] for i in range(1, len(by_gen)))
+    des.close_workers()
+
+
+def test_enhanced_best_energy_trends_resume_continuity():
+    kwargs = dict(
+        bounds=[(-5, 5)] * 3,
+        seed=13,
+        popsize=5,
+        maxiter=8,
+        tol=0,
+        atol=0,
+    )
+
+    continuous = DESolver_Enhanced(_sphere, **kwargs)
+    resumed = DESolver_Enhanced(_sphere, **kwargs)
+    for _ in range(2):
+        next(continuous)
+        next(resumed)
+
+    resumed = DESolver_Enhanced(_sphere, **json.loads(json.dumps(resumed.state)))
+    next(continuous)
+    next(resumed)
+
+    _assert_best_history_equalish(continuous.best_by_feval, resumed.best_by_feval)
+    _assert_best_history_equalish(continuous.best_by_generation, resumed.best_by_generation)
+    continuous.close_workers()
+    resumed.close_workers()
+
+
 def test_enhanced_workers_threads_state_roundtrip():
     des = DESolver_Enhanced(
         _sphere,
@@ -370,6 +422,15 @@ class _CallbackDESolverEnhanced(DESolver_Enhanced):
 
     def feval_callback(self, solver, parameters, rv, *args):
         self.callback_results.append((np.asarray(parameters), float(rv)))
+
+
+def _assert_best_history_equalish(left, right):
+    assert len(left) == len(right)
+    for l, r in zip(left, right):
+        assert l['nfev'] == r['nfev']
+        if 'generation' in l or 'generation' in r:
+            assert l['generation'] == r['generation']
+        assert np.isclose(l['best'], r['best'])
 
 
 class _InterruptingDESolverEnhanced(DESolver_Enhanced):
@@ -451,6 +512,8 @@ def test_enhanced_resume_with_different_workers_after_interrupt():
         assert np.isclose(y_base, y_res)
         assert np.allclose(baseline.X, resumed.X)
         assert np.allclose(baseline.Y, resumed.Y)
+        _assert_best_history_equalish(baseline.best_by_feval, resumed.best_by_feval)
+        _assert_best_history_equalish(baseline.best_by_generation, resumed.best_by_generation)
     finally:
         baseline.close_workers()
         interrupted.close_workers()

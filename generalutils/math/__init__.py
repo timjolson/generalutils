@@ -329,6 +329,8 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
               y - best result (lowest energy)
               state['rng_state'] - RNG state for deterministic save/resume continuity
               state['state_version'] - version marker for saved state format
+              state['best_energy_by_feval'] - best energy trend by function evaluations
+              state['best_energy_by_generation'] - best energy trend by generation
               
               gen_callback(DESolver_Enhanced)
               feval_callback(DESolver_Enhanced, x, y, *args)
@@ -342,6 +344,14 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
         self._pending_futures = []
         self._last_worker_results = []
         self._deferred_state = kwargs.pop('deferred_state', None)
+        best_energy_by_feval = kwargs.pop('best_energy_by_feval', None)
+        best_energy_by_generation = kwargs.pop('best_energy_by_generation', None)
+        generation_index = kwargs.pop('generation_index', None)
+        best_energy_seen = kwargs.pop('best_energy_seen', None)
+        self.best_energy_by_feval = []
+        self.best_energy_by_generation = []
+        self._generation_index = 0
+        self._best_energy_seen = np.inf
 
         if worker_mode is not None and kwargs.get('workers', 1) != 1:
             raise ValueError("Provide either workers or worker_mode/worker_count, not both.")
@@ -402,6 +412,12 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
             self._set_rng_state(rng_state)
         if self._deferred_state is not None:
             self._deferred_state = self._deserialize_deferred_state(self._deferred_state)
+        self._restore_energy_tracking_state(
+            best_energy_by_feval=best_energy_by_feval,
+            best_energy_by_generation=best_energy_by_generation,
+            generation_index=generation_index,
+            best_energy_seen=best_energy_seen,
+        )
 
     def _configure_parallel_workers(self):
         mode = str(self.worker_mode).lower()
@@ -450,6 +466,41 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
     def gen_callback(self):
         return None
 
+    def _restore_energy_tracking_state(
+            self,
+            best_energy_by_feval=None,
+            best_energy_by_generation=None,
+            generation_index=None,
+            best_energy_seen=None,
+    ):
+        self.best_energy_by_feval = list(best_energy_by_feval or [])
+        self.best_energy_by_generation = list(best_energy_by_generation or [])
+        self._generation_index = int(generation_index) if generation_index is not None else len(self.best_energy_by_generation)
+
+        if best_energy_seen is not None:
+            self._best_energy_seen = float(best_energy_seen)
+        elif len(self.best_energy_by_feval) > 0:
+            self._best_energy_seen = float(self.best_energy_by_feval[-1]['best'])
+        else:
+            finite = self.population_energies[np.isfinite(self.population_energies)]
+            self._best_energy_seen = float(np.min(finite)) if finite.size else np.inf
+
+    def _track_best_energy_feval(self, rv):
+        rv = float(rv)
+        if np.isfinite(rv):
+            self._best_energy_seen = min(float(self._best_energy_seen), rv)
+        self.best_energy_by_feval.append(dict(nfev=int(self._nfev), best=float(self._best_energy_seen)))
+
+    def _track_best_energy_generation(self):
+        self._generation_index += 1
+        self.best_energy_by_generation.append(
+            dict(
+                generation=int(self._generation_index),
+                nfev=int(self._nfev),
+                best=float(self.population_energies[0]),
+            )
+        )
+
     @staticmethod
     def _serialize_deferred_state(state):
         if state is None:
@@ -488,8 +539,9 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
             for idx in indices:
                 rv = self.func(parameters_pop[idx])
                 energies[idx] = rv
-                self.feval_callback(self, parameters_pop[idx], rv, *self.args)
                 self._nfev += 1
+                self._track_best_energy_feval(rv)
+                self.feval_callback(self, parameters_pop[idx], rv, *self.args)
             return
 
         pending = {}
@@ -504,8 +556,9 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
                 idx = pending[fut]
                 rv = fut.result()
                 energies[idx] = rv
-                self.feval_callback(self, parameters_pop[idx], rv, *self.args)
                 self._nfev += 1
+                self._track_best_energy_feval(rv)
+                self.feval_callback(self, parameters_pop[idx], rv, *self.args)
                 processed.add(fut)
         except KeyboardInterrupt:
             for fut, idx in pending.items():
@@ -514,8 +567,9 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
                 if fut.done():
                     rv = fut.result()
                     energies[idx] = rv
-                    self.feval_callback(self, parameters_pop[idx], rv, *self.args)
                     self._nfev += 1
+                    self._track_best_energy_feval(rv)
+                    self.feval_callback(self, parameters_pop[idx], rv, *self.args)
                     processed.add(fut)
             for fut in pending:
                 if fut not in processed:
@@ -561,11 +615,13 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
                         feasible = True
                         energy = self.func(parameters)
                         self._nfev += 1
+                        self._track_best_energy_feval(energy)
                 else:
                     feasible = True
                     cv = np.atleast_2d([0.])
                     energy = self.func(parameters)
                     self._nfev += 1
+                    self._track_best_energy_feval(energy)
 
                 self.feval_callback(self, parameters, energy, *self.args)
 
@@ -624,6 +680,7 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
             self._deferred_state = None
 
         x, nrg = self.x, self.population_energies[0]
+        self._track_best_energy_generation()
         self.gen_callback()
         return x, nrg
 
@@ -710,6 +767,10 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
             worker_mode=self.worker_mode,
             worker_count=self.worker_count,
             deferred_state=self._serialize_deferred_state(self._deferred_state),
+            best_energy_by_feval=self.best_energy_by_feval.copy(),
+            best_energy_by_generation=self.best_energy_by_generation.copy(),
+            generation_index=int(self._generation_index),
+            best_energy_seen=float(self._best_energy_seen),
             init=self.X.tolist(),
             nrg=self.population_energies.T.tolist(),
             constraints=list(self.constraints),
@@ -743,6 +804,14 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
     def y(self):
         """The current best energy"""
         return self.population_energies[0]
+
+    @property
+    def best_by_feval(self):
+        return self.best_energy_by_feval.copy()
+
+    @property
+    def best_by_generation(self):
+        return self.best_energy_by_generation.copy()
 
 
 class DESolver_Pbar(DESolver):
