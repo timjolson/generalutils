@@ -101,12 +101,72 @@ Example:
 
 Thread workers example:
 
+    import json
+    from generalutils.math import DESolver_Enhanced
+
+    def objective(parameters):
+        # Thread workers are useful when objective evaluations spend significant
+        # time waiting on I/O or otherwise release the GIL.
+        return sum(value * value for value in parameters)
+
     des = DESolver_Enhanced(
-        func,
+        objective,
         bounds=[(-5, 5)] * 3,
+        seed=7,
         worker_mode='threads',
         worker_count=4,
     )
+
+    # Each next/des.solve step waits for the current batch and reports callbacks
+    # and completed energies before advancing.
+    for _ in range(5):
+        best_parameters, best_energy = next(des)
+
+    saved = json.dumps(des.state)
+
+    # Threads can be resumed as threads, or as processes, with a different count.
+    resumed = DESolver_Enhanced(objective, **json.loads(saved))
+    resumed.close_workers()
+
+Process workers example:
+
+    from generalutils.math import DESolver_Enhanced
+
+    def objective(parameters):
+        # For process workers, the objective and supporting data should be
+        # top-level, picklable objects. Put pool creation in a main guard when
+        # running a script.
+        return sum(value * value for value in parameters)
+
+    def run():
+        des = DESolver_Enhanced(
+            objective,
+            bounds=[(-5, 5)] * 3,
+            seed=7,
+            worker_mode='processes',
+            worker_count=4,
+            maxiter=20,
+        )
+        result = des.solve()
+        print(result.x, result.fun)
+        des.close_workers()
+
+    if __name__ == '__main__':
+        run()
+
+Changing worker configuration while resuming:
+
+    # Resume with two thread workers instead of the saved process/thread configuration.
+    state = json.loads(saved)
+    state['worker_mode'] = 'threads'
+    state['worker_count'] = 2
+    resumed = DESolver_Enhanced(objective, **state)
+
+    # Completed energies already present in a deferred_state checkpoint remain
+    # there; only unfinished evaluations are scheduled again.
+    next(resumed)
+    print(resumed.best_by_feval)
+    print(resumed.best_by_generation)
 
     from differential_evolver import DESolver
     import json

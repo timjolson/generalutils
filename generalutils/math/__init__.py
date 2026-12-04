@@ -337,17 +337,22 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
               """
 
     def __init__(self, func, bounds, args=(), **kwargs):
+        # Parallel worker configuration is enhanced-class-only; it is kept separate
+        # from SciPy's workers argument so state and worker mode can be resumed independently.
         worker_mode = kwargs.pop('worker_mode', None)
         worker_count = kwargs.pop('worker_count', None)
         self._worker_executor = None
         self._workers_map_callable = None
         self._pending_futures = []
         self._last_worker_results = []
+        # deferred_state contains an interrupted generation's trial population and
+        # any completed trial energies, allowing an incomplete batch to be resumed.
         self._deferred_state = kwargs.pop('deferred_state', None)
         best_energy_by_feval = kwargs.pop('best_energy_by_feval', None)
         best_energy_by_generation = kwargs.pop('best_energy_by_generation', None)
         generation_index = kwargs.pop('generation_index', None)
         best_energy_seen = kwargs.pop('best_energy_seen', None)
+        # Trend histories are recorded independently of the SciPy population state.
         self.best_energy_by_feval = []
         self.best_energy_by_generation = []
         self._generation_index = 0
@@ -366,10 +371,12 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
         self.worker_mode = worker_mode
         self.worker_count = worker_count
 
-        # change `polish` default to False
+        # Preserve the enhanced solver's existing default: SciPy polishing is off
+        # unless the caller explicitly enables it.
         kwargs.setdefault('polish', False)
 
-        # state values used for restoring from a saved state
+        # Remove enhanced/SciPy-extra state keys before constructing the SciPy base
+        # so these values can be restored after population and RNG initialization.
         nrg = kwargs.pop('nrg', None)
         nfev = kwargs.pop('nfev', None)
         constraint_violation = kwargs.pop('constraint_violation', None)
@@ -428,9 +435,11 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
 
         if mode in ('thread', 'threads'):
             self.worker_mode = 'threads'
+            # Thread workers share process memory and are useful for I/O-bound objectives.
             self._worker_executor = ThreadPoolExecutor(max_workers=self.worker_count)
         elif mode in ('process', 'processes'):
             self.worker_mode = 'processes'
+            # Process workers isolate objective execution and are useful for CPU-bound objectives.
             self._worker_executor = ProcessPoolExecutor(max_workers=self.worker_count)
         else:
             raise ValueError("worker_mode must be one of: 'threads', 'processes'")
@@ -438,6 +447,9 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
         self._workers_map_callable = self._worker_map
 
     def _worker_map(self, fn, iterable):
+        # Materializing all futures before reporting is intentional: this path is used
+        # where SciPy requests a complete mapped batch, but individual iterations wait
+        # for every result before proceeding.
         futures = [self._worker_executor.submit(fn, item) for item in iterable]
         self._pending_futures = futures
         try:
@@ -486,12 +498,15 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
             self._best_energy_seen = float(np.min(finite)) if finite.size else np.inf
 
     def _track_best_energy_feval(self, rv):
+        # Update at the moment an evaluation completes, not only after its generation
+        # has finished, so worker and interruption timing are represented accurately.
         rv = float(rv)
         if np.isfinite(rv):
             self._best_energy_seen = min(float(self._best_energy_seen), rv)
         self.best_energy_by_feval.append(dict(nfev=int(self._nfev), best=float(self._best_energy_seen)))
 
     def _track_best_energy_generation(self):
+        # Captures the best population energy at the end of a generation.
         self._generation_index += 1
         self.best_energy_by_generation.append(
             dict(
@@ -527,6 +542,8 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
         if len(indices) == 0:
             return
 
+        # Respect an active maxfun budget even when a saved checkpoint contains more
+        # unfinished trial/evaluation entries than the restored solver is allowed.
         if np.isfinite(self.maxfun):
             budget = int(max(self.maxfun - self._nfev, 0))
             if budget <= 0:
@@ -552,6 +569,9 @@ class DESolver_Enhanced(DifferentialEvolutionSolver):
                 pending[fut] = idx
             self._pending_futures = list(pending.keys())
 
+            # Reporting as futures complete preserves partial work and callback timing.
+            # Completed energies are written immediately rather than waiting for the batch
+            # to finish or for the next generation to update the population.
             for fut in as_completed(pending):
                 idx = pending[fut]
                 rv = fut.result()
